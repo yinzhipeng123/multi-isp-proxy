@@ -18,6 +18,7 @@ venn
 # Local tooling
 .idea/
 .vscode/
+.opencode/
 
 # Dependencies
 vendor/

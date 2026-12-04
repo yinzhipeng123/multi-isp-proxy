@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Multi ISP Proxy</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Header -->
+    <header>
+      <div class="logo">⚡ Multi ISP Proxy</div>
+      <div id="status-badge" class="badge badge-off">未运行</div>
+    </header>
+
+    <!-- Main content: setup view -->
+    <div id="view-setup" class="view">
+      <section class="card">
+        <h2>网络接口</h2>
+        <p class="hint">选择要参与负载均衡的网络接口（至少 1 个）</p>
+        <div id="iface-list" class="iface-list">
+          <div class="loading">加载接口中...</div>
+        </div>
+        <div class="iface-actions">
+          <button id="btn-select-all" class="btn btn-sm">全选</button>
+          <button id="btn-select-none" class="btn btn-sm">取消全选</button>
+          <span id="iface-count" class="muted">已选 0 个</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>负载均衡模式</h2>
+        <div class="mode-options">
+          <label class="radio-card" id="mode-rr">
+            <input type="radio" name="mode" value="round-robin" checked />
+            <div class="radio-content">
+              <div class="radio-title">Round-Robin 轮询</div>
+              <div class="radio-desc">均匀分配连接到所有接口。适合下载管理器、多标签浏览。</div>
+            </div>
+          </label>
+          <label class="radio-card" id="mode-fo">
+            <input type="radio" name="mode" value="failover" />
+            <div class="radio-content">
+              <div class="radio-title">Failover 故障转移</div>
+              <div class="radio-desc">使用主接口，故障时自动切换。适合单连接应用、流媒体。</div>
+            </div>
+          </label>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>代理设置</h2>
+        <div class="form-row">
+          <label>HTTP 代理地址</label>
+          <input type="text" id="proxy-addr" value="127.0.0.1:1080" />
+        </div>
+        <div class="form-row">
+          <label class="checkbox-label">
+            <input type="checkbox" id="auto-sys-proxy" checked />
+            自动配置 Windows 系统代理
+            <span class="hint-inline">（退出时自动恢复）</span>
+          </label>
+        </div>
+      </section>
+
+      <div class="actions">
+        <button id="btn-start" class="btn btn-primary btn-lg">启动代理</button>
+        <button id="btn-save" class="btn btn-lg">💾 保存设置</button>
+        <button id="btn-refresh" class="btn btn-lg">刷新接口</button>
+      </div>
+      <div id="save-status" class="save-status" style="display:none;"></div>
+
+      <div id="setup-error" class="error-box" style="display:none;"></div>
+    </div>
+
+    <!-- Main content: running view -->
+    <div id="view-running" class="view" style="display:none;">
+      <section class="card">
+        <h2>运行状态</h2>
+        <div class="status-grid">
+          <div class="status-item">
+            <div class="status-label">HTTP 代理</div>
+            <div class="status-value" id="http-addr">-</div>
+          </div>
+          <div class="status-item">
+            <div class="status-label">SOCKS5 代理</div>
+            <div class="status-value" id="socks5-addr">-</div>
+          </div>
+          <div class="status-item">
+            <div class="status-label">模式</div>
+            <div class="status-value" id="mode-label">-</div>
+          </div>
+          <div class="status-item">
+            <div class="status-label">系统代理</div>
+            <div class="status-value" id="sysproxy-label">-</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>接口状态</h2>
+        <table class="stats-table">
+          <thead>
+            <tr>
+              <th>状态</th>
+              <th>接口</th>
+              <th>IP 地址</th>
+              <th>↑ 发送</th>
+              <th>↓ 接收</th>
+            </tr>
+          </thead>
+          <tbody id="iface-stats">
+          </tbody>
+        </table>
+      </section>
+
+      <section class="card">
+        <h2>连接统计</h2>
+        <div class="status-grid">
+          <div class="status-item">
+            <div class="status-label">活跃连接</div>
+            <div class="status-value big" id="active-conns">0</div>
+          </div>
+          <div class="status-item">
+            <div class="status-label">总连接数</div>
+            <div class="status-value big" id="total-conns">0</div>
+          </div>
+        </div>
+      </section>
+
+      <div class="actions">
+        <button id="btn-reset-stats" class="btn">重置统计</button>
+        <button id="btn-stop" class="btn btn-danger btn-lg">停止代理</button>
+      </div>
+    </div>
+
+    <!-- Footer -->
+    <footer>
+      <span id="footer-info">Ready</span>
+    </footer>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
