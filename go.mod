@@ -5,7 +5,6 @@ go 1.26.0
 require (
 	charm.land/bubbletea/v2 v2.0.9
 	charm.land/lipgloss/v2 v2.0.6
-	github.com/energye/systray v1.0.3
 	github.com/things-go/go-socks5 v0.1.3
 	github.com/wailsapp/wails/v2 v2.17.1
 	golang.org/x/sys v0.48.0

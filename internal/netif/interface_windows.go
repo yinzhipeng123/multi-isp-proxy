@@ -5,11 +5,14 @@ package netif
 import (
 	"os/exec"
 	"strings"
+	"syscall"
 )
 
 // populateDetails fills in friendly names and gateway info using PowerShell on Windows.
 func populateDetails(interfaces []*NetInterface) {
-	// Query Windows for adapter details via PowerShell
+	// Query Windows for adapter details via PowerShell.
+	// HideWindow prevents a console window from flashing for each call,
+	// which is critical when the parent is a GUI-subsystem app (no console).
 	cmd := exec.Command("powershell", "-NoProfile", "-Command",
 		`Get-NetIPConfiguration | Where-Object { $_.IPv4Address -ne $null } | ForEach-Object {
 			$alias = $_.InterfaceAlias
@@ -17,6 +20,13 @@ func populateDetails(interfaces []*NetInterface) {
 			$gw = ($_.IPv4DefaultGateway | Select-Object -First 1).NextHop
 			"$alias||$ip||$gw"
 		}`)
+	// CREATE_NO_WINDOW (0x08000000): don't create a console window for the
+	// child process. Combined with HideWindow this ensures no PowerShell
+	// window flashes, even when launched from a GUI-subsystem parent.
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow: true,
+		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
+	}
 
 	out, err := cmd.Output()
 	if err != nil {

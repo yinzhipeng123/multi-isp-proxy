@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -18,7 +17,6 @@ import (
 	"github.com/YudaKusumaID/multi-isp-proxy/internal/netif"
 	"github.com/YudaKusumaID/multi-isp-proxy/internal/proxy"
 	"github.com/YudaKusumaID/multi-isp-proxy/internal/sysproxy"
-	"github.com/energye/systray"
 	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -79,9 +77,7 @@ type App struct {
 	autoProxyOn    bool
 	mode           balancer.Mode
 
-	// System tray
-	trayRunning    bool
-	quitRequested  bool // true when user chooses "Quit" from tray
+	quitRequested bool // true when user chooses "Quit" from tray
 }
 
 // NewApp creates a new App.
@@ -90,12 +86,17 @@ func NewApp() *App {
 }
 
 // configPath returns the path to the persisted settings file.
+// Placed in the same directory as the executable so it travels with the binary.
 func configPath() (string, error) {
-	configDir, err := os.UserConfigDir()
+	exePath, err := os.Executable()
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("获取可执行文件路径失败: %w", err)
 	}
-	return filepath.Join(configDir, "multi-isp-proxy", "config.json"), nil
+	// Resolve symlinks (e.g. when launched via a shortcut)
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+		exePath = resolved
+	}
+	return filepath.Join(filepath.Dir(exePath), "config.json"), nil
 }
 
 // startup is called when the app starts.
@@ -127,8 +128,10 @@ func (a *App) startup(ctx context.Context) {
 		return
 	}
 
-	// Start system tray
-	a.startTray()
+	// Start the system tray on Wails' main UI thread (see tray_windows.go).
+	// The window + icon must be created on the same thread that owns the
+	// process' single message loop, or the icon won't receive messages.
+	a.startTrayOnUIThread()
 
 	// Discover interfaces asynchronously to avoid blocking UI
 	go func() {
@@ -145,6 +148,30 @@ func (a *App) startup(ctx context.Context) {
 	log.Printf("[gui] app:started event emitted")
 }
 
+// startTrayOnUIThread starts the native Win32 tray. The tray window is
+// created on a dedicated OS thread that runs its own message loop (see
+// tray_windows.go). That thread is independent of Wails' UI thread, so the
+// tray icon stays responsive even when the proxy is busy.
+func (a *App) startTrayOnUIThread() {
+	setTrayApp(a)
+	startTrayNative()
+
+	// Periodically refresh the tray tooltip to reflect proxy state.
+	// This is a light NIM_MODIFY (no window creation, no message pump),
+	// so it never starves the tray's message loop.
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			status := "未运行"
+			if a.session != nil {
+				status = "运行中"
+			}
+			updateTrayTooltip("Multi ISP Proxy - " + status)
+		}
+	}()
+}
+
 // shutdown is called when the app is closing.
 func (a *App) shutdown(ctx context.Context) {
 	log.Printf("[gui] Shutdown, quitRequested=%v", a.quitRequested)
@@ -154,13 +181,9 @@ func (a *App) shutdown(ctx context.Context) {
 	if a.instanceLock != nil {
 		_ = a.instanceLock.Release()
 	}
-	// Stop the tray so the goroutine doesn't linger
-	if a.trayRunning {
-		systray.Quit()
-	}
+	// Remove the tray icon (safe from any thread).
+	stopTrayNative()
 }
-
-// quitFromTray performs the actual application quit.
 
 // domReady is called after the frontend DOM is ready.
 func (a *App) domReady(ctx context.Context) {
@@ -168,80 +191,11 @@ func (a *App) domReady(ctx context.Context) {
 	wruntime.EventsEmit(a.ctx, "app:domready")
 }
 
-// ---------- System Tray ----------
-
-// startTray starts the system tray icon.
-// It runs on its own goroutine (systray.Run blocks).
-func (a *App) startTray() {
-	go func() {
-		a.trayRunning = true
-		systray.Run(a.trayLoop, func() {
-			a.trayRunning = false
-			log.Printf("[gui] System tray stopped")
-		})
-	}()
-}
-
-// trayLoop is the systray lifecycle: onReady → menu setup with click callbacks.
-func (a *App) trayLoop() {
-	systray.SetIcon(trayIconBytes())
-	systray.SetTitle("Multi ISP Proxy")
-	systray.SetTooltip("Multi ISP Proxy - 双击恢复窗口")
-
-	mShow := systray.AddMenuItem("显示主窗口", "Show main window")
-	mShow.Click(func() {
-		a.showFromTray()
-	})
-
-	mStop := systray.AddMenuItem("停止代理", "Stop proxy")
-	mStop.Click(func() {
-		a.stopFromTray()
-	})
-
-	systray.AddSeparator()
-
-	mQuit := systray.AddMenuItem("退出", "Quit application")
-	mQuit.Click(func() {
-		a.quitFromTray()
-	})
-}
-
-// trayIconBytes returns the 32x32 PNG icon for the system tray.
-// Purple circle with white center (matching the app's --primary color #7c3aed).
-// The file is also embedded in the frontend assets for reuse.
-var trayIconBase64 = "AAABAAEAICAAAAEAIAAQAQAAFgAAAIlQTkcNChoKAAAADUlIRFIAAAAgAAAAIAgGAAAAc3p69AAAANdJREFUeJzsVsERwjAMC4wA28Bq8ILVYBtYof2mbWxLtdOkd/XbSLIsk55T4zoEuAU8br/B8/tTLbL39wphww6wk6L9pkqvxclwQ3UggtzCEQVEkVt4fZ4hM/3rc4HJSriLcCDkGunz/jeF5KGkV2BNzDhCC0DBGRF9hrCZAC2A7G61/pxnIkD7y0TSjfa7riC69iUAXQOzLtoBC5zNSjF07FvAkM6DLqY++jkukaeuQ4h+VKIl4akORInQcGCCNZlABoAzwLoRvUKxalzLptX8DMcAAAD//5MdXBlKvrh9AAAAAElFTkSuQmCC"
-
-func trayIconBytes() []byte {
-	b, _ := base64.StdEncoding.DecodeString(trayIconBase64)
-	return b
-}
-
-// showFromTray restores the main window.
-func (a *App) showFromTray() {
-	if a.ctx == nil {
-		return
-	}
-	wruntime.WindowShow(a.ctx)
-	wruntime.WindowUnminimise(a.ctx)
-}
-
-// stopFromTray stops the proxy if running.
-func (a *App) stopFromTray() {
-	if a.session == nil {
-		return
-	}
-	if err := a.StopProxy(); err != nil {
-		log.Printf("[gui] tray stop error: %v", err)
-	}
-}
-
-// quitFromTray performs the actual application quit.
-func (a *App) quitFromTray() {
-	a.quitRequested = true
-	if a.ctx != nil {
-		wruntime.Quit(a.ctx)
-	}
-}
+// ---------- System Tray (native Win32, see tray_windows.go) ----------
+// The tray icon is implemented in tray_windows.go as a native Win32
+// Shell_NotifyIcon window that hooks into Wails' own message loop.
+// The menu callbacks (show / stop / quit) live there too, so they always
+// run on a thread that can safely call wruntime.* APIs.
 
 
 

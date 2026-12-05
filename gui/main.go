@@ -51,12 +51,12 @@ func main() {
 		OnStartup:  app.startup,
 		OnShutdown: app.shutdown,
 		OnDomReady: app.domReady,
-		// OnBeforeClose: allow the close only when quit was requested from tray.
-		// When HideWindowOnClose is true, returning true here still lets the
-		// window hide (tray path). We use quitRequested to distinguish the
-		// tray "Quit" menu from the window X button.
+		// OnBeforeClose is called by Wails on Quit(). Returning true
+		// PREVENTS the close. We only prevent when the user has NOT yet
+		// chosen "Quit" from the tray (i.e. they pressed the window X,
+		// which with HideWindowOnClose just hides the window anyway).
 		OnBeforeClose: func(ctx context.Context) bool {
-			return app.quitRequested
+			return !app.quitRequested
 		},
 		Bind: []interface{}{
 			app,
