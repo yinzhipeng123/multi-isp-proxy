@@ -154,11 +154,12 @@ func (a *App) startup(ctx context.Context) {
 // tray icon stays responsive even when the proxy is busy.
 func (a *App) startTrayOnUIThread() {
 	setTrayApp(a)
+	// The tray window is created AND pumped on a dedicated OS thread (see
+	// startTrayNative → trayMessageLoop). This keeps the tray fully
+	// independent of Wails' UI thread.
 	startTrayNative()
 
 	// Periodically refresh the tray tooltip to reflect proxy state.
-	// This is a light NIM_MODIFY (no window creation, no message pump),
-	// so it never starves the tray's message loop.
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
@@ -189,6 +190,9 @@ func (a *App) shutdown(ctx context.Context) {
 func (a *App) domReady(ctx context.Context) {
 	log.Printf("[gui] DOM is ready!")
 	wruntime.EventsEmit(a.ctx, "app:domready")
+
+	// Set the main window's title-bar icon to match the tray icon.
+	setMainWindowIcon()
 }
 
 // ---------- System Tray (native Win32, see tray_windows.go) ----------

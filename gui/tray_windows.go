@@ -136,6 +136,7 @@ var (
 	pCreateWindowEx      = user32.NewProc("CreateWindowExW")
 	pDefWindowProc       = user32.NewProc("DefWindowProcW")
 	pRegisterWindowMsg   = user32.NewProc("RegisterWindowMessageW")
+	pShowWindow          = user32.NewProc("ShowWindow")
 	pLoadImage           = user32.NewProc("LoadImageW")
 	pCreatePopupMenu     = user32.NewProc("CreatePopupMenu")
 	pDestroyMenu         = user32.NewProc("DestroyMenu")
@@ -148,6 +149,7 @@ var (
 	pGetMessage          = user32.NewProc("GetMessageW")
 	pTranslateMessage    = user32.NewProc("TranslateMessage")
 	pDispatchMessage     = user32.NewProc("DispatchMessageW")
+	pSendMessage         = user32.NewProc("SendMessageW")
 	pGetModuleHandle     = kernel32.NewProc("GetModuleHandleW")
 	pShellNotifyIcon     = shell32.NewProc("Shell_NotifyIconW")
 )
@@ -163,17 +165,32 @@ var (
 	trayWmMsg     uint32
 	trayWmTaskbar uint32
 	trayStopOnce  sync.Once
+	trayLoopOnce  sync.Once
+	trayLoopStop  chan struct{} // closed to stop the message loop
 )
 
-// startTrayNative creates the hidden tray window, registers the icon, and
-// starts a dedicated OS-thread message loop in a goroutine. Safe to call
-// from any goroutine.
+// startTrayNative spawns a dedicated OS thread that creates the hidden
+// tray window, registers the icon, and runs the message pump. Win32
+// thread-affinity requires the window to be created AND pumped on the
+// same thread, so all of this happens inside trayThread.
+//
+// Safe to call from any goroutine (it just launches the thread).
 func startTrayNative() {
-	if !trayReady {
-		if err := initTrayWindow(); err != nil {
-			log.Printf("[gui] tray: init failed: %v", err)
-			return
-		}
+	trayLoopOnce.Do(func() {
+		trayLoopStop = make(chan struct{})
+		go trayThread()
+	})
+}
+
+// trayThread is the dedicated tray OS thread. It creates the window,
+// registers the icon, then pumps messages until stopped.
+func trayThread() {
+	runtime.LockOSThread()
+	log.Printf("[gui] tray: dedicated thread started")
+
+	if err := initTrayWindow(); err != nil {
+		log.Printf("[gui] tray: init failed: %v", err)
+		return
 	}
 
 	res, _, _ := pRegisterWindowMsg.Call(uintptr(unsafe.Pointer(
@@ -192,16 +209,31 @@ func startTrayNative() {
 	trayReady = addRes != 0
 	trayMu.Unlock()
 	if !trayReady && addErr != nil {
-		log.Printf("[gui] tray: NIM_ADD failed: %v (stale icon from previous run? try restarting)", addErr)
-	}
-
-	if !trayReady {
+		log.Printf("[gui] tray: NIM_ADD failed: %v", addErr)
 		return
 	}
 	log.Printf("[gui] tray: native icon registered, hwnd=%d wmMsg=0x%X", trayHWND, trayWmMsg)
 
-	// Start the dedicated message loop on a locked OS thread.
-	go trayMessageLoop()
+	// Message pump (runs on this same thread that created the window).
+	log.Printf("[gui] tray: message loop started")
+	var msg winMsg
+	for {
+		ret, _, _ := pGetMessage.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+		switch int32(ret) {
+		case -1:
+			log.Printf("[gui] tray: GetMessage failed, exiting")
+			return
+		case 0:
+			log.Printf("[gui] tray: message loop received WM_QUIT, exiting")
+			return
+		}
+		pTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+		pDispatchMessage.Call(uintptr(unsafe.Pointer(&msg)))
+		if msg.Hwnd == trayHWND && msg.Message == wmDestroy {
+			log.Printf("[gui] tray: window destroyed, message loop exiting")
+			return
+		}
+	}
 }
 
 func initTrayWindow() error {
@@ -232,24 +264,32 @@ func initTrayWindow() error {
 		log.Printf("[gui] tray: RegisterClassExW returned 0 (class may already exist), continuing")
 	}
 
-	// HWND_MESSAGE is (HWND)-3. On 64-bit it must be sign-extended to
-	// 0xFFFFFFFFFFFFFFFD.
-	const hwndMessage = uintptr(0xFFFFFFFFFFFFFFFD)
+	// The window must be a REAL top-level window (parent=NULL) so it has
+	// its own input queue and can receive WM_RBUTTONUP from the tray icon.
+	// HWND_MESSAGE windows have NO input queue and never get mouse messages.
+	// Style = 0 → invisible, no caption, no taskbar entry (SW_HIDE below).
+	const (
+		WS_POPUP = 0x80000000
+	)
+	_ = WS_POPUP
 	hwnd, _, err := pCreateWindowEx.Call(
-		0,
-		uintptr(unsafe.Pointer(classNamePtr)),
-		0,
-		0,
-		0, 0, 0, 0,
-		hwndMessage,
-		0,
-		uintptr(instance),
-		0,
+		0,                                    // dwExStyle (0 = no tool window)
+		uintptr(unsafe.Pointer(classNamePtr)), // lpClassName
+		0,                                    // lpWindowName (none)
+		0,                                    // dwStyle: 0 = no visible chrome
+		0, 0, 0, 0,                           // pos/size (irrelevant, hidden)
+		0,                                    // hWndParent: NULL = top-level
+		0,                                    // hMenu
+		uintptr(instance),                    // hInstance
+		0,                                    // lpParam
 	)
 	if hwnd == 0 {
 		return fmt.Errorf("CreateWindowExW: %w", err)
 	}
 	trayHWND = hwnd
+
+	// Keep the window hidden. (We never call ShowWindow(SW_SHOW).)
+	pShowWindow.Call(hwnd, 0) // SW_HIDE
 
 	if h, err := loadTrayIcon(); err == nil {
 		trayIcon = h
@@ -261,43 +301,22 @@ func initTrayWindow() error {
 	return nil
 }
 
-// trayMessageLoop runs the dedicated message pump for the tray window.
-// It lives on its own locked OS thread, so Wails' UI thread is never
-// starved (and this loop never blocks Wails).
-func trayMessageLoop() {
-	runtime.LockOSThread()
-	var msg winMsg
-	log.Printf("[gui] tray: message loop started")
-	for {
-		ret, _, _ := pGetMessage.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
-		switch int32(ret) {
-		case -1:
-			log.Printf("[gui] tray: GetMessage failed, exiting loop")
-			return
-		case 0:
-			// WM_QUIT or window destroyed: end the loop.
-			log.Printf("[gui] tray: message loop exiting")
-			return
-		}
-		pTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
-		pDispatchMessage.Call(uintptr(unsafe.Pointer(&msg)))
-		if msg.Hwnd == trayHWND && msg.Message == wmDestroy {
-			// Our window is gone; stop pumping.
-			log.Printf("[gui] tray: window destroyed, message loop exiting")
-			return
-		}
-	}
-}
+
 
 // trayWndProc is the window procedure for the hidden tray window.
 func trayWndProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 	switch msg {
 	case wmCommand:
 		id := uint32(wparam & 0xFFFF)
+		log.Printf("[gui] tray: WM_COMMAND id=0x%X", id)
 		if e, ok := lookupMenuEntry(id); ok && e.fn != nil {
+			// Remove the entry so it doesn't accumulate. The callback runs
+			// in a goroutine; the entry is no longer needed.
+			removeMenuEntry(id)
 			go e.fn()
 		}
 	case trayWmMsg:
+		log.Printf("[gui] tray: tray callback msg lparam=0x%X", lparam)
 		switch lparam {
 		case wmRbuttonUp:
 			showTrayMenu()
@@ -373,6 +392,14 @@ func removeMenuEntry(id uint32) {
 // showTrayMenu builds the popup at the cursor and tracks it.
 // Called from the wndProc (inside the tray message loop).
 func showTrayMenu() {
+	log.Printf("[gui] tray: showTrayMenu called")
+
+	// Clear any stale entries from a previous menu open (in case the user
+	// closed the menu with Esc before WM_COMMAND arrived).
+	menuMu.Lock()
+	menuItems = make(map[uint32]menuEntry)
+	menuMu.Unlock()
+
 	hMenu, _, err := pCreatePopupMenu.Call()
 	if hMenu == 0 {
 		log.Printf("[gui] tray: CreatePopupMenu failed: %v", err)
@@ -400,15 +427,26 @@ func showTrayMenu() {
 
 	var pt winPoint
 	pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	log.Printf("[gui] tray: cursor at (%d,%d), calling TrackPopupMenu", pt.X, pt.Y)
 	pSetForegroundWindow.Call(trayHWND)
-	pTrackPopupMenu.Call(hMenu, TPM_BOTTOMALIGN|TPM_RIGHTBUTTON, uintptr(pt.X), uintptr(pt.Y), 0, trayHWND, 0)
+	tpmRes, _, tpmErr := pTrackPopupMenu.Call(
+		hMenu,
+		TPM_BOTTOMALIGN|TPM_RIGHTBUTTON,
+		uintptr(pt.X), uintptr(pt.Y),
+		0, // ctrlZ
+		trayHWND,
+		0,
+	)
+	log.Printf("[gui] tray: TrackPopupMenu returned res=%d err=%v", tpmRes, tpmErr)
 
-	// TrackPopupMenu is modal: by the time it returns, the WM_COMMAND for
-	// the chosen item has already been dispatched (or the menu was
-	// dismissed). Remove the one-shot entries to keep the registry small.
-	removeMenuEntry(idShow)
-	removeMenuEntry(idStop)
-	removeMenuEntry(idQuit)
+	// After TrackPopupMenu returns, send WM_NULL to the window to finalize
+	// menu tracking (required by Win32 for proper focus restoration).
+	pDefWindowProc.Call(trayHWND, 0x0000 /* WM_NULL */, 0, 0)
+
+	// NOTE: We do NOT remove the menu entries here. WM_COMMAND is delivered
+	// asynchronously (can be delayed by seconds if the message loop is busy),
+	// and lookupMenuEntry must still find them when it arrives. Entries are
+	// cleaned up in the WM_COMMAND handler after the callback fires.
 }
 
 func insertTrayMenuItem(hMenu uintptr, id uint32, label string, disabled bool) {
@@ -473,6 +511,12 @@ func trayStopProxy() {
 	log.Printf("[gui] tray: Stop proxy clicked")
 	if err := trayApp.StopProxy(); err != nil {
 		log.Printf("[gui] tray stop error: %v", err)
+		return
+	}
+	// Notify the frontend so it switches back to the setup view.
+	if trayApp.ctx != nil {
+		wruntime.EventsEmit(trayApp.ctx, "app:proxy-stopped")
+		log.Printf("[gui] tray: emitted app:proxy-stopped event")
 	}
 }
 
@@ -489,7 +533,7 @@ func trayQuit() {
 
 // ---------- icon ----------
 
-//go:embed frontend/tray_icon.ico
+//go:embed frontend/app_icon.ico
 var embeddedTrayIcon []byte
 
 var (
@@ -535,6 +579,47 @@ func loadTrayIcon() (uintptr, error) {
 	return h, nil
 }
 
+// ---------- main window icon ----------
+
+var pFindWindow = user32.NewProc("FindWindowW")
+
+// setMainWindowIcon sets the Wails main window's title-bar icon (both
+// large and small) to the embedded app_icon.ico. It finds the main window
+// by class+title (Wails uses class "Wails" and the app title) and sends
+// WM_SETICON. Call from OnDomReady or startup.
+func setMainWindowIcon() {
+	titlePtr, _ := syscall.UTF16PtrFromString("Multi ISP Proxy")
+	hwnd, _, _ := pFindWindow.Call(0, uintptr(unsafe.Pointer(titlePtr)))
+	if hwnd == 0 {
+		log.Printf("[gui] window icon: FindWindow failed, skipping")
+		return
+	}
+	tmp := trayIconTempPath()
+	if err := writeTrayIconFile(tmp); err != nil {
+		log.Printf("[gui] window icon: write failed: %v", err)
+		return
+	}
+	pathPtr, _ := syscall.UTF16PtrFromString(tmp)
+	// Load large icon (32x32)
+	hLarge, _, _ := pLoadImage.Call(
+		0, uintptr(unsafe.Pointer(pathPtr)), IMAGE_ICON,
+		32, 32, LR_LOADFROMFILE,
+	)
+	// Load small icon (16x16)
+	hSmall, _, _ := pLoadImage.Call(
+		0, uintptr(unsafe.Pointer(pathPtr)), IMAGE_ICON,
+		16, 16, LR_LOADFROMFILE,
+	)
+	const (
+		WM_SETICON = 0x0080
+		ICON_BIG   = 0
+		ICON_SMALL = 1
+	)
+	pSendMessage.Call(hwnd, WM_SETICON, ICON_BIG, hLarge)
+	pSendMessage.Call(hwnd, WM_SETICON, ICON_SMALL, hSmall)
+	log.Printf("[gui] window icon: set on hwnd=%d (large=%d small=%d)", hwnd, hLarge, hSmall)
+}
+
 // ---------- shutdown ----------
 
 // stopTrayNative removes the icon and ends the dedicated message loop.
@@ -552,8 +637,10 @@ func stopTrayNative() {
 		if hwnd != 0 {
 			pDestroyWindow.Call(hwnd)
 		}
-		// End the dedicated message loop on its OS thread.
-		pPostQuitMessage.Call(0)
+		// Signal the message loop (running on the main UI thread) to stop.
+		if trayLoopStop != nil {
+			close(trayLoopStop)
+		}
 		log.Printf("[gui] tray: native icon removed")
 	})
 }

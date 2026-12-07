@@ -197,8 +197,10 @@ async function startProxy() {
     return;
   }
 
-  $("#btn-start").disabled = true;
-  setFooter("正在启动...");
+  const btnStart = $("#btn-start");
+  btnStart.disabled = true;
+  btnStart.innerHTML = '<span class="spinner"></span>正在启动...';
+  setFooter("正在启动代理...");
 
   try {
     await App.StartProxy({
@@ -217,13 +219,23 @@ async function startProxy() {
     showError(String(err));
     setFooter("启动失败");
   } finally {
-    $("#btn-start").disabled = false;
+    btnStart.disabled = false;
+    // Only restore if the setup view is still visible (i.e. start failed
+    // and we're back on the setup screen). If start succeeded, the running
+    // view is showing and this button is irrelevant.
+    if ($("#view-setup").style.display !== "none") {
+      btnStart.innerHTML = "启动代理";
+    }
   }
 }
 
 async function stopProxy() {
-  $("#btn-stop").disabled = true;
-  setFooter("正在停止...");
+  const btn = $("#btn-stop");
+  btn.disabled = true;
+  // Show a spinner + status text so the user knows the system is waiting
+  // for active connections to drain.
+  btn.innerHTML = '<span class="spinner"></span>正在停止...';
+  setFooter("正在停止代理，等待活跃连接关闭...");
   stopRefresh();
   try {
     await App.StopProxy();
@@ -233,9 +245,21 @@ async function stopProxy() {
     setFooter("代理已停止");
     await loadInterfaces();
   } catch (err) {
-    setFooter("停止时出错: " + err);
+    // If the proxy was already stopped (e.g. from tray), just refresh
+    // the UI silently instead of showing an error.
+    const msg = String(err);
+    if (msg.includes("代理未在运行")) {
+      running = false;
+      setBadge("未运行", "badge-off");
+      setView("setup");
+      setFooter("代理已停止");
+      await loadInterfaces();
+    } else {
+      setFooter("停止时出错: " + msg);
+    }
   } finally {
-    $("#btn-stop").disabled = false;
+    btn.disabled = false;
+    btn.innerHTML = "停止代理";
   }
 }
 
@@ -402,6 +426,18 @@ document.addEventListener("DOMContentLoaded", async () => {
   onEvent("app:ifaces-ready", () => {
     console.log("[gui-js] app:ifaces-ready event received");
     App.LogFrontend("app:ifaces-ready event received");
+    loadInterfaces();
+  });
+
+  // Listen for proxy stopped from tray — switch back to setup view
+  onEvent("app:proxy-stopped", () => {
+    console.log("[gui-js] app:proxy-stopped event received");
+    App.LogFrontend("app:proxy-stopped event received");
+    running = false;
+    stopRefresh();
+    setBadge("未运行", "badge-off");
+    setView("setup");
+    setFooter("代理已停止");
     loadInterfaces();
   });
 
