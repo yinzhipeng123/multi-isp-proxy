@@ -16,7 +16,14 @@ jobs:
   release:
     name: Build and publish
     needs: ci
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            goos: windows
+          - os: ubuntu-latest
+            goos: linux
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     permissions:
       contents: write
@@ -32,7 +39,17 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
-      - name: Validate release tag
+      - name: Validate release tag (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+            Write-Error "Release tag must follow semantic versioning, for example v1.2.3"
+            exit 1
+          }
+
+      - name: Validate release tag (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           if [[ ! "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
@@ -40,26 +57,62 @@ jobs:
             exit 1
           fi
 
-      - name: Build release binaries
+      # ---------- Windows: CLI + GUI ----------
+      - name: Build Windows binaries (CLI + GUI)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $version = $env:VERSION
+          # CLI / TUI
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=${version}" -o dist/multi-isp-proxy_windows_amd64.exe ./cmd/multi-isp-proxy
+          # GUI (Wails v2, requires CGO for WebView2 on some setups, but works with CGO_ENABLED=0 for static)
+          $env:CGO_ENABLED = "0"
+          go build -tags dev -trimpath -ldflags "-s -w -H windowsgui -X main.version=${version}" -o dist/MultiISPProxy_windows_amd64.exe ./gui
+          Write-Host "Built: multi-isp-proxy_windows_amd64.exe"
+          Write-Host "Built: MultiISPProxy_windows_amd64.exe"
+
+      # ---------- Linux: CLI only (GUI is Windows-only) ----------
+      - name: Build Linux binary (CLI)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           mkdir -p dist
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o dist/multi-isp-proxy_windows_amd64.exe ./cmd/multi-isp-proxy
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o dist/multi-isp-proxy_linux_amd64 ./cmd/multi-isp-proxy
           ./dist/multi-isp-proxy_linux_amd64 -version | grep -Fx "multi-isp-proxy ${VERSION}"
 
       - name: Create checksums
-        working-directory: dist
         shell: bash
-        run: sha256sum multi-isp-proxy_windows_amd64.exe multi-isp-proxy_linux_amd64 > checksums.txt
+        run: |
+          cd dist
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            sha256sum multi-isp-proxy_windows_amd64.exe MultiISPProxy_windows_amd64.exe > checksums_windows.txt
+          else
+            sha256sum multi-isp-proxy_linux_amd64 > checksums_linux.txt
+          fi
 
-      - name: Publish GitHub release
+      - name: Publish Windows release
+        if: runner.os == 'Windows'
         uses: softprops/action-gh-release@v3.0.3
         with:
-          name: Multi ISP Proxy ${{ github.ref_name }}
-          generate_release_notes: true
+          name: Multi ISP Proxy ${{ github.ref_name }} (Windows)
+          draft: true
           fail_on_unmatched_files: true
           files: |
             dist/multi-isp-proxy_windows_amd64.exe
+            dist/MultiISPProxy_windows_amd64.exe
+            dist/checksums_windows.txt
+
+      - name: Publish Linux release
+        if: runner.os == 'Linux'
+        uses: softprops/action-gh-release@v3.0.3
+        with:
+          name: Multi ISP Proxy ${{ github.ref_name }} (Linux)
+          draft: true
+          fail_on_unmatched_files: true
+          files: |
             dist/multi-isp-proxy_linux_amd64
-            dist/checksums.txt
+            dist/checksums_linux.txt
