@@ -1,3 +1,5 @@
+//go:build windows
+
 package main
 
 import (
@@ -31,10 +33,10 @@ type InterfaceInfo struct {
 
 // StartConfig holds the frontend's start request.
 type StartConfig struct {
-	Addr             string   `json:"addr"`
-	Mode             string   `json:"mode"`
-	InterfaceIndices []int    `json:"interfaceIndices"`
-	AutoSystemProxy  bool     `json:"autoSystemProxy"`
+	Addr             string `json:"addr"`
+	Mode             string `json:"mode"`
+	InterfaceIndices []int  `json:"interfaceIndices"`
+	AutoSystemProxy  bool   `json:"autoSystemProxy"`
 }
 
 // SavedConfig is the persisted user settings.
@@ -48,13 +50,13 @@ type SavedConfig struct {
 
 // RunningStatus holds the running proxy state for the frontend.
 type RunningStatus struct {
-	HTTPAddr          string            `json:"httpAddr"`
-	Socks5Addr        string            `json:"socks5Addr"`
-	ModeLabel         string            `json:"modeLabel"`
-	SystemProxy       bool              `json:"systemProxy"`
-	ActiveConnections int64             `json:"activeConnections"`
-	TotalConnections  int64             `json:"totalConnections"`
-	Interfaces        []ifaceStat       `json:"interfaces"`
+	HTTPAddr          string      `json:"httpAddr"`
+	Socks5Addr        string      `json:"socks5Addr"`
+	ModeLabel         string      `json:"modeLabel"`
+	SystemProxy       bool        `json:"systemProxy"`
+	ActiveConnections int64       `json:"activeConnections"`
+	TotalConnections  int64       `json:"totalConnections"`
+	Interfaces        []ifaceStat `json:"interfaces"`
 }
 
 type ifaceStat struct {
@@ -72,17 +74,51 @@ type App struct {
 	allIfaces      []*netif.NetInterface
 	selectedIfaces []*netif.NetInterface
 	session        *app.Session
+	starting       bool
 	instanceLock   *instance.Lock
 	systemProxy    *sysproxy.Manager
 	autoProxyOn    bool
 	mode           balancer.Mode
 
-	quitRequested bool // true when user chooses "Quit" from tray
+	quitRequested bool          // true when user chooses "Quit" from tray
+	tooltipStop   chan struct{} // closed on shutdown to stop tooltip ticker
+	configPathFn  func() (string, error)
 }
 
 // NewApp creates a new App.
 func NewApp() *App {
 	return &App{}
+}
+
+// Context returns the Wails runtime context safely.
+func (a *App) Context() context.Context {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ctx
+}
+
+// RequestQuit marks that the user explicitly requested application exit.
+func (a *App) RequestQuit() {
+	a.mu.Lock()
+	a.quitRequested = true
+	a.mu.Unlock()
+}
+
+// IsQuitRequested reports whether explicit exit was requested.
+func (a *App) IsQuitRequested() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.quitRequested
+}
+
+func (a *App) resolveConfigPath() (string, error) {
+	a.mu.Lock()
+	fn := a.configPathFn
+	a.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return configPath()
 }
 
 // configPath returns the path to the persisted settings file.
@@ -101,7 +137,9 @@ func configPath() (string, error) {
 
 // startup is called when the app starts.
 func (a *App) startup(ctx context.Context) {
+	a.mu.Lock()
 	a.ctx = ctx
+	a.mu.Unlock()
 
 	// Acquire single-instance lock
 	lockPath, err := instance.DefaultPath()
@@ -114,7 +152,9 @@ func (a *App) startup(ctx context.Context) {
 		a.fatal("无法启动: " + err.Error())
 		return
 	}
+	a.mu.Lock()
 	a.instanceLock = lock
+	a.mu.Unlock()
 
 	// Create system proxy manager and recover if needed
 	journalPath, err := sysproxy.DefaultJournalPath()
@@ -122,29 +162,36 @@ func (a *App) startup(ctx context.Context) {
 		a.fatal("获取恢复日志路径失败: " + err.Error())
 		return
 	}
-	a.systemProxy = sysproxy.NewManager(journalPath)
-	if _, err := a.systemProxy.Recover(); err != nil {
+	sysProxy := sysproxy.NewManager(journalPath)
+	a.mu.Lock()
+	a.systemProxy = sysProxy
+	a.mu.Unlock()
+	if _, err := sysProxy.Recover(); err != nil {
 		a.fatal("恢复系统代理设置失败: " + err.Error())
 		return
 	}
 
-	// Start the system tray on Wails' main UI thread (see tray_windows.go).
-	// The window + icon must be created on the same thread that owns the
-	// process' single message loop, or the icon won't receive messages.
+	// Start the system tray on a dedicated Win32 OS thread (see tray_windows.go).
 	a.startTrayOnUIThread()
 
 	// Discover interfaces asynchronously to avoid blocking UI
 	go func() {
 		log.Printf("[gui] Discovering interfaces...")
 		a.discoverInterfaces()
-		log.Printf("[gui] Discovered %d interfaces", len(a.allIfaces))
-		log.Printf("[gui] Emitting app:ifaces-ready event")
-		wruntime.EventsEmit(a.ctx, "app:ifaces-ready")
-		log.Printf("[gui] app:ifaces-ready event emitted")
+		a.mu.Lock()
+		count := len(a.allIfaces)
+		runCtx := a.ctx
+		a.mu.Unlock()
+		log.Printf("[gui] Discovered %d interfaces", count)
+		if runCtx != nil {
+			log.Printf("[gui] Emitting app:ifaces-ready event")
+			wruntime.EventsEmit(runCtx, "app:ifaces-ready")
+			log.Printf("[gui] app:ifaces-ready event emitted")
+		}
 	}()
 
 	log.Printf("[gui] Emitting app:started event")
-	wruntime.EventsEmit(a.ctx, "app:started")
+	wruntime.EventsEmit(ctx, "app:started")
 	log.Printf("[gui] app:started event emitted")
 }
 
@@ -159,28 +206,57 @@ func (a *App) startTrayOnUIThread() {
 	// independent of Wails' UI thread.
 	startTrayNative()
 
+	stopCh := make(chan struct{})
+	a.mu.Lock()
+	a.tooltipStop = stopCh
+	a.mu.Unlock()
+
 	// Periodically refresh the tray tooltip to reflect proxy state.
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
-		for range ticker.C {
-			status := "未运行"
-			if a.session != nil {
-				status = "运行中"
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				status := "未运行"
+				if a.IsRunning() {
+					status = "运行中"
+				}
+				updateTrayTooltip("Multi ISP Proxy - " + status)
 			}
-			updateTrayTooltip("Multi ISP Proxy - " + status)
 		}
 	}()
 }
 
 // shutdown is called when the app is closing.
 func (a *App) shutdown(ctx context.Context) {
-	log.Printf("[gui] Shutdown, quitRequested=%v", a.quitRequested)
-	if a.session != nil {
-		_ = a.session.Stop()
+	a.mu.Lock()
+	quitRequested := a.quitRequested
+	session := a.session
+	a.session = nil
+	a.selectedIfaces = nil
+	a.autoProxyOn = false
+	lock := a.instanceLock
+	a.instanceLock = nil
+	stopCh := a.tooltipStop
+	a.tooltipStop = nil
+	a.mu.Unlock()
+
+	log.Printf("[gui] Shutdown, quitRequested=%v", quitRequested)
+	if stopCh != nil {
+		close(stopCh)
 	}
-	if a.instanceLock != nil {
-		_ = a.instanceLock.Release()
+	if session != nil {
+		if err := session.Stop(); err != nil {
+			log.Printf("[gui] shutdown session.Stop error: %v", err)
+		}
+	}
+	if lock != nil {
+		if err := lock.Release(); err != nil {
+			log.Printf("[gui] shutdown instanceLock.Release error: %v", err)
+		}
 	}
 	// Remove the tray icon (safe from any thread).
 	stopTrayNative()
@@ -201,11 +277,11 @@ func (a *App) domReady(ctx context.Context) {
 // The menu callbacks (show / stop / quit) live there too, so they always
 // run on a thread that can safely call wruntime.* APIs.
 
-
-
 // fatal emits an error event to the frontend.
 func (a *App) fatal(msg string) {
-	wruntime.EventsEmit(a.ctx, "app:fatal", msg)
+	if ctx := a.Context(); ctx != nil {
+		wruntime.EventsEmit(ctx, "app:fatal", msg)
+	}
 }
 
 // discoverInterfaces refreshes the list of available interfaces.
@@ -252,41 +328,47 @@ func (a *App) ListInterfaces() []InterfaceInfo {
 
 // StartProxy starts the proxy with the given configuration.
 func (a *App) StartProxy(cfg StartConfig) error {
-	if a.session != nil {
+	a.mu.Lock()
+	if a.session != nil || a.starting {
+		a.mu.Unlock()
 		return fmt.Errorf("代理已在运行中")
 	}
 
 	// Validate indices
 	if len(cfg.InterfaceIndices) == 0 {
+		a.mu.Unlock()
 		return fmt.Errorf("请至少选择一个网络接口")
 	}
 
-	a.selectedIfaces = nil
+	selected := make([]*netif.NetInterface, 0, len(cfg.InterfaceIndices))
 	for _, idx := range cfg.InterfaceIndices {
 		if idx < 0 || idx >= len(a.allIfaces) {
+			a.mu.Unlock()
 			return fmt.Errorf("无效的接口索引 %d", idx)
 		}
-		a.selectedIfaces = append(a.selectedIfaces, a.allIfaces[idx])
+		selected = append(selected, a.allIfaces[idx])
 	}
-	selected := a.selectedIfaces
 
 	// Determine mode
 	mode := balancer.ModeRoundRobin
 	if cfg.Mode == "failover" {
 		mode = balancer.ModeFailover
 	}
-	a.mode = mode
 
 	// Determine system proxy
 	autoProxy := cfg.AutoSystemProxy && sysproxy.Supported()
-	a.autoProxyOn = autoProxy
-
 	var sysProxy app.SystemProxy
 	if a.systemProxy != nil {
 		sysProxy = a.systemProxy
 	}
+	parentCtx := a.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	a.starting = true
+	a.mu.Unlock()
 
-	a.session = app.NewSession(app.Config{
+	session := app.NewSession(app.Config{
 		Proxy:           proxy.Config{HTTPAddr: cfg.Addr},
 		Mode:            mode,
 		Interfaces:      selected,
@@ -295,43 +377,108 @@ func (a *App) StartProxy(cfg StartConfig) error {
 		HealthInterval:  5 * time.Second,
 	})
 
-	if err := a.session.Start(a.ctx); err != nil {
-		a.session = nil
+	if err := session.Start(parentCtx); err != nil {
+		a.mu.Lock()
+		a.starting = false
+		a.mu.Unlock()
 		return fmt.Errorf("启动代理失败: %w", err)
 	}
 
+	a.mu.Lock()
+	a.starting = false
+	a.session = session
+	a.selectedIfaces = selected
+	a.mode = mode
+	a.autoProxyOn = autoProxy
+	a.mu.Unlock()
+
+	go a.watchSession(session)
 	return nil
+}
+
+// watchSession monitors an active session for unexpected runtime failures and
+// notifies the frontend if the proxy exits with an error.
+func (a *App) watchSession(session *app.Session) {
+	err := session.Wait()
+	if err == nil {
+		return
+	}
+	log.Printf("[gui] proxy session exited with error: %v", err)
+
+	a.mu.Lock()
+	isCurrent := a.session == session
+	runCtx := a.ctx
+	a.mu.Unlock()
+	if !isCurrent {
+		return
+	}
+
+	if stopErr := session.Stop(); stopErr != nil {
+		log.Printf("[gui] watchSession cleanup error: %v", stopErr)
+	} else {
+		a.mu.Lock()
+		if a.session == session {
+			a.session = nil
+			a.selectedIfaces = nil
+			a.autoProxyOn = false
+		}
+		a.mu.Unlock()
+	}
+
+	if runCtx != nil {
+		wruntime.EventsEmit(runCtx, "app:proxy-error", err.Error())
+	}
 }
 
 // StopProxy stops the running proxy and restores system settings.
 func (a *App) StopProxy() error {
-	if a.session == nil {
+	a.mu.Lock()
+	session := a.session
+	a.mu.Unlock()
+
+	if session == nil {
 		return fmt.Errorf("代理未在运行")
 	}
-	err := a.session.Stop()
-	a.session = nil
-	a.selectedIfaces = nil
-	a.autoProxyOn = false
-	return err
+
+	if err := session.Stop(); err != nil {
+		// Keep a.session so rollback remains retryable on next StopProxy/shutdown.
+		return err
+	}
+
+	a.mu.Lock()
+	if a.session == session {
+		a.session = nil
+		a.selectedIfaces = nil
+		a.autoProxyOn = false
+	}
+	a.mu.Unlock()
+	return nil
 }
 
 // GetRunningStatus returns the current running proxy state.
 func (a *App) GetRunningStatus() *RunningStatus {
-	if a.session == nil {
+	a.mu.Lock()
+	session := a.session
+	mode := a.mode
+	autoProxyOn := a.autoProxyOn
+	selected := append([]*netif.NetInterface(nil), a.selectedIfaces...)
+	a.mu.Unlock()
+
+	if session == nil {
 		return nil
 	}
 
-	stats := a.session.Stats()
+	stats := session.Stats()
 	status := &RunningStatus{
-		HTTPAddr:          a.session.HTTPAddr(),
-		Socks5Addr:        a.session.Socks5Addr(),
-		ModeLabel:         a.mode.String(),
-		SystemProxy:       a.autoProxyOn,
+		HTTPAddr:          session.HTTPAddr(),
+		Socks5Addr:        session.Socks5Addr(),
+		ModeLabel:         mode.String(),
+		SystemProxy:       autoProxyOn,
 		ActiveConnections: stats.ActiveConnections,
 		TotalConnections:  stats.TotalConnections,
 	}
 
-	for _, iface := range a.selectedIfaces {
+	for _, iface := range selected {
 		sent, recv := iface.Stats()
 		status.Interfaces = append(status.Interfaces, ifaceStat{
 			Name:      iface.FriendlyName,
@@ -347,10 +494,15 @@ func (a *App) GetRunningStatus() *RunningStatus {
 
 // ResetStats resets the traffic counters.
 func (a *App) ResetStats() error {
-	if a.session == nil {
+	a.mu.Lock()
+	session := a.session
+	selected := append([]*netif.NetInterface(nil), a.selectedIfaces...)
+	a.mu.Unlock()
+
+	if session == nil {
 		return fmt.Errorf("代理未在运行")
 	}
-	for _, iface := range a.selectedIfaces {
+	for _, iface := range selected {
 		iface.ResetStats()
 	}
 	return nil
@@ -358,6 +510,8 @@ func (a *App) ResetStats() error {
 
 // IsRunning reports whether the proxy is currently active.
 func (a *App) IsRunning() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	return a.session != nil
 }
 
@@ -381,7 +535,7 @@ func (a *App) SaveConfig(addr, mode string, autoSystemProxy bool, selectedIfaceN
 		SelectedIfaces:  selectedIfaceNames,
 	}
 
-	path, err := configPath()
+	path, err := a.resolveConfigPath()
 	if err != nil {
 		return fmt.Errorf("获取配置路径失败: %w", err)
 	}
@@ -412,7 +566,7 @@ func (a *App) SaveConfig(addr, mode string, autoSystemProxy bool, selectedIfaceN
 
 // LoadConfig reads persisted settings from disk.
 func (a *App) LoadConfig() *SavedConfig {
-	path, err := configPath()
+	path, err := a.resolveConfigPath()
 	if err != nil {
 		log.Printf("[gui] LoadConfig: cannot get path: %v", err)
 		return nil

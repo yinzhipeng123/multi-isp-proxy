@@ -10,6 +10,7 @@ import (
 
 // NetInterface represents a network interface with its connection details.
 type NetInterface struct {
+	Index        int
 	Name         string
 	FriendlyName string
 	IP           net.IP
@@ -17,6 +18,7 @@ type NetInterface struct {
 	Alive        bool
 	BytesSent    uint64
 	BytesRecv    uint64
+	lastSuccess  time.Time
 	mu           sync.RWMutex
 }
 
@@ -32,6 +34,28 @@ func (n *NetInterface) SetAlive(alive bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.Alive = alive
+}
+
+// MarkSuccess marks the interface alive and records the timestamp of a
+// successful real outbound connection. This prevents periodic public-internet
+// probes from marking pure-intranet interfaces DOWN while they are actively
+// serving traffic.
+func (n *NetInterface) MarkSuccess() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.Alive = true
+	n.lastSuccess = time.Now()
+}
+
+// RecentlyActive reports whether the interface completed a real outbound
+// connection within the given window.
+func (n *NetInterface) RecentlyActive(window time.Duration) bool {
+	if window <= 0 {
+		return false
+	}
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return !n.lastSuccess.IsZero() && time.Since(n.lastSuccess) <= window
 }
 
 // AddBytesSent atomically adds to the sent counter.
@@ -113,6 +137,7 @@ func Discover() ([]*NetInterface, error) {
 			}
 
 			ni := &NetInterface{
+				Index:        iface.Index,
 				Name:         iface.Name,
 				FriendlyName: iface.Name,
 				IP:           ip.To4(),
@@ -143,6 +168,7 @@ func CheckHealthContext(ctx context.Context, ni *NetInterface) bool {
 	dialer := &net.Dialer{
 		Timeout:   3 * time.Second,
 		LocalAddr: &net.TCPAddr{IP: ni.IP},
+		Control:   dialerControl(ni.Index),
 	}
 	// Try primary check (Cloudflare)
 	conn, err := dialer.DialContext(ctx, "tcp", "1.1.1.1:443")
@@ -164,10 +190,51 @@ func CheckHealthContext(ctx context.Context, ni *NetInterface) bool {
 	return false
 }
 
+const recentTrafficGrace = 60 * time.Second
+
+// interfaceIsUpWithIP checks whether the OS interface is still up and owns ni.IP.
+func interfaceIsUpWithIP(ni *NetInterface) bool {
+	if ni == nil || ni.IP == nil {
+		return false
+	}
+	var iface *net.Interface
+	var err error
+	if ni.Index > 0 {
+		iface, err = net.InterfaceByIndex(ni.Index)
+	} else if ni.Name != "" {
+		iface, err = net.InterfaceByName(ni.Name)
+	}
+	if err != nil || iface == nil || iface.Flags&net.FlagUp == 0 {
+		return false
+	}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return false
+	}
+	for _, addr := range addrs {
+		var ip net.IP
+		switch v := addr.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip != nil && ip.Equal(ni.IP) {
+			return true
+		}
+	}
+	return false
+}
+
 // Monitor periodically checks the health of all interfaces and updates their status.
 func Monitor(ctx context.Context, interfaces []*NetInterface, interval time.Duration) {
 	MonitorWithChecker(ctx, interfaces, interval, func(ctx context.Context, ni *NetInterface) bool {
-		return CheckHealthContext(ctx, ni)
+		if CheckHealthContext(ctx, ni) {
+			return true
+		}
+		// Keep pure-intranet interfaces marked UP while they are actively
+		// succeeding on real proxy traffic and the OS adapter remains UP.
+		return ni.RecentlyActive(recentTrafficGrace) && interfaceIsUpWithIP(ni)
 	})
 }
 

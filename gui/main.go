@@ -1,3 +1,5 @@
+//go:build windows
+
 package main
 
 import (
@@ -17,15 +19,41 @@ import (
 //go:embed all:frontend
 var assets embed.FS
 
+var version = "dev"
+
+const maxLogSize = 5 << 20
+
+func openGUILogFile(logDir string) (*os.File, string, error) {
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		return nil, "", err
+	}
+	logPath := filepath.Join(logDir, "gui.log")
+	if info, err := os.Stat(logPath); err == nil && info.Size() >= maxLogSize {
+		rotatedPath := logPath + ".1"
+		if err := os.Remove(rotatedPath); err != nil && !os.IsNotExist(err) {
+			return nil, "", err
+		}
+		if err := os.Rename(logPath, rotatedPath); err != nil {
+			return nil, "", err
+		}
+	} else if err != nil && !os.IsNotExist(err) {
+		return nil, "", err
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, "", err
+	}
+	return f, logPath, nil
+}
+
 func main() {
-	// Write log to file for debugging
+	// Write log to file with size rotation for debugging
 	if cacheDir, err := os.UserCacheDir(); err == nil {
 		logDir := filepath.Join(cacheDir, "multi-isp-proxy")
-		if err := os.MkdirAll(logDir, 0o700); err == nil {
-			if f, err := os.OpenFile(filepath.Join(logDir, "gui.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
-				log.SetOutput(f)
-				log.SetFlags(log.LstdFlags)
-			}
+		if f, _, err := openGUILogFile(logDir); err == nil {
+			defer f.Close()
+			log.SetOutput(f)
+			log.SetFlags(log.LstdFlags)
 		}
 	}
 
@@ -56,7 +84,7 @@ func main() {
 		// chosen "Quit" from the tray (i.e. they pressed the window X,
 		// which with HideWindowOnClose just hides the window anyway).
 		OnBeforeClose: func(ctx context.Context) bool {
-			return !app.quitRequested
+			return !app.IsQuitRequested()
 		},
 		Bind: []interface{}{
 			app,

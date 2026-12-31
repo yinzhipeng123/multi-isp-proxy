@@ -26,10 +26,20 @@ import (
 const (
 	defaultDialTimeout        = 15 * time.Second
 	defaultDialAttemptTimeout = 5 * time.Second
+	defaultFallbackDelay      = 600 * time.Millisecond
+	defaultAffinityTTL        = 5 * time.Minute
+	maxAffinityEntries        = 2048
 	defaultReadHeaderTimeout  = 10 * time.Second
 	defaultIdleTimeout        = 90 * time.Second
 	defaultResponseTimeout    = 30 * time.Second
 )
+
+type dialIfIndexKey struct{}
+
+type affinityEntry struct {
+	ip        string
+	expiresAt time.Time
+}
 
 // Stats holds proxy server statistics.
 type Stats struct {
@@ -45,6 +55,8 @@ type Config struct {
 	Password              string
 	DialTimeout           time.Duration
 	DialAttemptTimeout    time.Duration
+	FallbackDelay         time.Duration
+	AffinityTTL           time.Duration
 	ReadHeaderTimeout     time.Duration
 	IdleTimeout           time.Duration
 	ResponseHeaderTimeout time.Duration
@@ -65,13 +77,15 @@ type Server struct {
 
 	stats Stats
 
-	mu      sync.Mutex
-	started bool
-	cancel  context.CancelFunc
-	done    chan struct{}
-	runErr  error
-	active  map[net.Conn]struct{}
-	dial    func(context.Context, string, string, net.Addr) (net.Conn, error)
+	mu         sync.Mutex
+	started    bool
+	cancel     context.CancelFunc
+	done       chan struct{}
+	runErr     error
+	active     map[net.Conn]struct{}
+	dial       func(context.Context, string, string, net.Addr) (net.Conn, error)
+	affinityMu sync.Mutex
+	affinity   map[string]affinityEntry
 }
 
 // NewServer creates a loopback-only server with safe timeout defaults.
@@ -87,6 +101,12 @@ func NewServerWithConfig(config Config, bal balancer.Strategy) *Server {
 	if config.DialAttemptTimeout <= 0 || config.DialAttemptTimeout > config.DialTimeout {
 		config.DialAttemptTimeout = min(defaultDialAttemptTimeout, config.DialTimeout)
 	}
+	if config.FallbackDelay == 0 {
+		config.FallbackDelay = min(defaultFallbackDelay, config.DialAttemptTimeout)
+	}
+	if config.AffinityTTL == 0 {
+		config.AffinityTTL = defaultAffinityTTL
+	}
 	if config.ReadHeaderTimeout <= 0 {
 		config.ReadHeaderTimeout = defaultReadHeaderTimeout
 	}
@@ -98,14 +118,17 @@ func NewServerWithConfig(config Config, bal balancer.Strategy) *Server {
 	}
 
 	s := &Server{
-		config: config,
-		bal:    bal,
-		active: make(map[net.Conn]struct{}),
+		config:   config,
+		bal:      bal,
+		active:   make(map[net.Conn]struct{}),
+		affinity: make(map[string]affinityEntry),
 		dial: func(ctx context.Context, network, addr string, localAddr net.Addr) (net.Conn, error) {
+			ifIndex, _ := ctx.Value(dialIfIndexKey{}).(int)
 			dialer := &net.Dialer{
 				Timeout:   config.DialAttemptTimeout,
 				KeepAlive: 30 * time.Second,
 				LocalAddr: localAddr,
+				Control:   dialerControl(ifIndex),
 			}
 			return dialer.DialContext(ctx, network, addr)
 		},
@@ -444,6 +467,11 @@ func normalizeTarget(host, defaultPort string) (string, error) {
 }
 
 // dialWithBalancer retries every candidate supplied by the strategy.
+// When multiple candidates exist and FallbackDelay > 0, it uses staggered
+// parallel dialing (Happy Eyeballs style) so a blackholed primary interface
+// does not stall fallback for the full attempt timeout. Hosts that succeed via
+// a fallback interface are temporarily pinned in the affinity cache so
+// subsequent connections go directly to the working interface.
 func (s *Server) dialWithBalancer(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, s.config.DialTimeout)
 	defer cancel()
@@ -453,8 +481,24 @@ func (s *Server) dialWithBalancer(ctx context.Context, network, addr string) (ne
 		return nil, errors.New("no available network interface")
 	}
 
+	affinityKey := targetAffinityKey(addr)
+	candidates, affinityHit := s.applyAffinity(candidates, affinityKey)
+
+	if len(candidates) == 1 || s.config.FallbackDelay <= 0 {
+		return s.dialSerial(dialCtx, network, addr, candidates, affinityKey, affinityHit)
+	}
+	return s.dialStaggered(dialCtx, network, addr, candidates, affinityKey, affinityHit)
+}
+
+func (s *Server) dialSerial(
+	dialCtx context.Context,
+	network, addr string,
+	candidates []*netif.NetInterface,
+	affinityKey string,
+	affinityHit bool,
+) (net.Conn, error) {
 	var failures []error
-	for _, iface := range candidates {
+	for i, iface := range candidates {
 		if err := dialCtx.Err(); err != nil {
 			failures = append(failures, err)
 			break
@@ -463,7 +507,10 @@ func (s *Server) dialWithBalancer(ctx context.Context, network, addr string) (ne
 		if err != nil {
 			return nil, err
 		}
-		attemptCtx, attemptCancel := context.WithTimeout(dialCtx, s.config.DialAttemptTimeout)
+		attemptCtx, attemptCancel := context.WithTimeout(
+			context.WithValue(dialCtx, dialIfIndexKey{}, iface.Index),
+			s.config.DialAttemptTimeout,
+		)
 		conn, err := s.dial(attemptCtx, network, addr, localAddr)
 		attemptCancel()
 		if err != nil {
@@ -472,19 +519,252 @@ func (s *Server) dialWithBalancer(ctx context.Context, network, addr string) (ne
 			continue
 		}
 
-		log.Printf("[proxy] connected via %s to %s", iface.IP, addr)
-		iface.SetAlive(true)
-		atomic.AddInt64(&s.stats.TotalConnections, 1)
-		atomic.AddInt64(&s.stats.ActiveConnections, 1)
-		return &trackedConn{
-			Conn:  conn,
-			iface: iface,
-			onClose: func() {
-				atomic.AddInt64(&s.stats.ActiveConnections, -1)
-			},
-		}, nil
+		if i > 0 {
+			s.recordAffinity(affinityKey, iface)
+		}
+		return s.wrapConnected(conn, iface, addr), nil
+	}
+	if affinityHit {
+		s.evictAffinity(affinityKey, candidates[0].IP.String())
 	}
 	return nil, fmt.Errorf("all network interfaces failed for %s: %w", addr, errors.Join(failures...))
+}
+
+type dialAttemptResult struct {
+	index int
+	iface *netif.NetInterface
+	conn  net.Conn
+	err   error
+}
+
+func (s *Server) dialStaggered(
+	dialCtx context.Context,
+	network, addr string,
+	candidates []*netif.NetInterface,
+	affinityKey string,
+	affinityHit bool,
+) (net.Conn, error) {
+	// Pre-validate local addresses before spawning goroutines.
+	localAddrs := make([]net.Addr, len(candidates))
+	for i, iface := range candidates {
+		localAddr, err := localAddrForNetwork(network, iface.IP)
+		if err != nil {
+			return nil, err
+		}
+		localAddrs[i] = localAddr
+	}
+
+	raceCtx, raceCancel := context.WithCancel(dialCtx)
+	defer raceCancel()
+
+	results := make(chan dialAttemptResult, len(candidates))
+	failures := make([]error, len(candidates))
+	var won atomic.Bool
+
+	launch := func(idx int) {
+		iface := candidates[idx]
+		localAddr := localAddrs[idx]
+		go func() {
+			attemptCtx, attemptCancel := context.WithTimeout(
+				context.WithValue(raceCtx, dialIfIndexKey{}, iface.Index),
+				s.config.DialAttemptTimeout,
+			)
+			conn, err := s.dial(attemptCtx, network, addr, localAddr)
+			attemptCancel()
+			if err == nil {
+				if !won.CompareAndSwap(false, true) {
+					_ = conn.Close()
+					return
+				}
+				raceCancel()
+			}
+			results <- dialAttemptResult{index: idx, iface: iface, conn: conn, err: err}
+		}()
+	}
+
+	nextToLaunch := 0
+	inFlight := 0
+	launch(nextToLaunch)
+	nextToLaunch++
+	inFlight++
+
+	timer := time.NewTimer(s.config.FallbackDelay)
+	defer timer.Stop()
+
+	for inFlight > 0 {
+		var timerCh <-chan time.Time
+		if nextToLaunch < len(candidates) {
+			timerCh = timer.C
+		}
+
+		select {
+		case res := <-results:
+			inFlight--
+			if res.err == nil {
+				if res.index > 0 {
+					s.recordAffinity(affinityKey, res.iface)
+				}
+				return s.wrapConnected(res.conn, res.iface, addr), nil
+			}
+			failures[res.index] = fmt.Errorf("%s: %w", res.iface.String(), res.err)
+			log.Printf("[proxy] dial via %s to %s failed: %v", res.iface.IP, addr, res.err)
+			if nextToLaunch < len(candidates) && raceCtx.Err() == nil {
+				launch(nextToLaunch)
+				nextToLaunch++
+				inFlight++
+				if nextToLaunch < len(candidates) {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(s.config.FallbackDelay)
+				}
+			}
+		case <-timerCh:
+			if nextToLaunch < len(candidates) && raceCtx.Err() == nil {
+				launch(nextToLaunch)
+				nextToLaunch++
+				inFlight++
+				if nextToLaunch < len(candidates) {
+					timer.Reset(s.config.FallbackDelay)
+				}
+			}
+		case <-dialCtx.Done():
+			if !won.CompareAndSwap(false, true) {
+				// A concurrent attempt already claimed the win; wait for its
+				// connection and close it so no socket leaks.
+				for inFlight > 0 {
+					res := <-results
+					inFlight--
+					if res.err == nil && res.conn != nil {
+						_ = res.conn.Close()
+						break
+					}
+				}
+			}
+			raceCancel()
+			ordered := collectFailures(failures, dialCtx.Err())
+			if affinityHit {
+				s.evictAffinity(affinityKey, candidates[0].IP.String())
+			}
+			return nil, fmt.Errorf("all network interfaces failed for %s: %w", addr, errors.Join(ordered...))
+		}
+	}
+
+	if affinityHit {
+		s.evictAffinity(affinityKey, candidates[0].IP.String())
+	}
+	ordered := collectFailures(failures, dialCtx.Err())
+	return nil, fmt.Errorf("all network interfaces failed for %s: %w", addr, errors.Join(ordered...))
+}
+
+func collectFailures(failures []error, fallback error) []error {
+	out := make([]error, 0, len(failures)+1)
+	for _, err := range failures {
+		if err != nil {
+			out = append(out, err)
+		}
+	}
+	if len(out) == 0 && fallback != nil {
+		out = append(out, fallback)
+	}
+	return out
+}
+
+func (s *Server) wrapConnected(conn net.Conn, iface *netif.NetInterface, addr string) net.Conn {
+	log.Printf("[proxy] connected via %s to %s", iface.IP, addr)
+	iface.MarkSuccess()
+	atomic.AddInt64(&s.stats.TotalConnections, 1)
+	atomic.AddInt64(&s.stats.ActiveConnections, 1)
+	return &trackedConn{
+		Conn:  conn,
+		iface: iface,
+		onClose: func() {
+			atomic.AddInt64(&s.stats.ActiveConnections, -1)
+		},
+	}
+}
+
+func targetAffinityKey(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return strings.ToLower(strings.TrimSpace(addr))
+	}
+	return strings.ToLower(strings.TrimSpace(host))
+}
+
+func (s *Server) applyAffinity(candidates []*netif.NetInterface, key string) ([]*netif.NetInterface, bool) {
+	if s.config.AffinityTTL <= 0 || key == "" || len(candidates) <= 1 {
+		return candidates, false
+	}
+	now := time.Now()
+	s.affinityMu.Lock()
+	entry, ok := s.affinity[key]
+	if ok && now.After(entry.expiresAt) {
+		delete(s.affinity, key)
+		ok = false
+	}
+	s.affinityMu.Unlock()
+	if !ok {
+		return candidates, false
+	}
+
+	preferredIdx := -1
+	for i, iface := range candidates {
+		if iface != nil && iface.IP != nil && iface.IP.String() == entry.ip {
+			preferredIdx = i
+			break
+		}
+	}
+	if preferredIdx <= 0 {
+		return candidates, preferredIdx == 0
+	}
+
+	reordered := make([]*netif.NetInterface, 0, len(candidates))
+	reordered = append(reordered, candidates[preferredIdx])
+	reordered = append(reordered, candidates[:preferredIdx]...)
+	reordered = append(reordered, candidates[preferredIdx+1:]...)
+	return reordered, true
+}
+
+func (s *Server) recordAffinity(key string, iface *netif.NetInterface) {
+	if s.config.AffinityTTL <= 0 || key == "" || iface == nil || iface.IP == nil {
+		return
+	}
+	now := time.Now()
+	s.affinityMu.Lock()
+	defer s.affinityMu.Unlock()
+	if len(s.affinity) >= maxAffinityEntries {
+		for k, v := range s.affinity {
+			if now.After(v.expiresAt) {
+				delete(s.affinity, k)
+			}
+		}
+		if len(s.affinity) >= maxAffinityEntries {
+			// Still full: drop an arbitrary entry to cap memory.
+			for k := range s.affinity {
+				delete(s.affinity, k)
+				break
+			}
+		}
+	}
+	s.affinity[key] = affinityEntry{
+		ip:        iface.IP.String(),
+		expiresAt: now.Add(s.config.AffinityTTL),
+	}
+}
+
+func (s *Server) evictAffinity(key, ip string) {
+	if key == "" {
+		return
+	}
+	s.affinityMu.Lock()
+	if entry, ok := s.affinity[key]; ok && (ip == "" || entry.ip == ip) {
+		delete(s.affinity, key)
+	}
+	s.affinityMu.Unlock()
 }
 
 func deriveSOCKS5Addr(httpAddr string) string {

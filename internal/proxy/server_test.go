@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -253,5 +254,171 @@ func TestLocalAddrForNetwork(t *testing.T) {
 
 	if _, err := localAddrForNetwork("unix", ip); err == nil {
 		t.Fatal("unsupported network returned no error")
+	}
+}
+
+func TestStaggeredFailoverBeatsBlackholedPrimary(t *testing.T) {
+	first := &netif.NetInterface{Name: "wan", IP: net.ParseIP("192.0.2.1")}
+	second := &netif.NetInterface{Name: "lan", IP: net.ParseIP("192.0.2.2")}
+	first.SetAlive(true)
+	second.SetAlive(true)
+
+	server := NewServerWithConfig(Config{
+		HTTPAddr:           "127.0.0.1:0",
+		DialTimeout:        5 * time.Second,
+		DialAttemptTimeout: 2 * time.Second,
+		FallbackDelay:      40 * time.Millisecond,
+	}, balancer.NewFailover([]*netif.NetInterface{first, second}))
+
+	peer, successful := net.Pipe()
+	defer peer.Close()
+
+	primaryCanceled := make(chan struct{}, 1)
+	server.dial = func(ctx context.Context, _, _ string, local net.Addr) (net.Conn, error) {
+		if strings.HasPrefix(local.String(), "192.0.2.1:") {
+			// Simulate blackholed SYN packets that hang until canceled.
+			<-ctx.Done()
+			primaryCanceled <- struct{}{}
+			return nil, ctx.Err()
+		}
+		return successful, nil
+	}
+
+	start := time.Now()
+	conn, err := server.dialWithBalancer(context.Background(), "tcp", "intranet.internal:443")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("dialWithBalancer: %v", err)
+	}
+	defer conn.Close()
+
+	if elapsed >= time.Second {
+		t.Fatalf("staggered failover took %v, expected much less than DialAttemptTimeout (2s)", elapsed)
+	}
+	select {
+	case <-primaryCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("losing primary dial was not canceled after secondary won")
+	}
+	if !second.RecentlyActive(time.Minute) {
+		t.Fatal("winning interface was not marked recently active")
+	}
+}
+
+func TestTargetAffinityPromotesWorkingInterfaceAndEvictsOnFailure(t *testing.T) {
+	primary := &netif.NetInterface{Name: "wan", IP: net.ParseIP("192.0.2.1")}
+	secondary := &netif.NetInterface{Name: "lan", IP: net.ParseIP("192.0.2.2")}
+	primary.SetAlive(true)
+	secondary.SetAlive(true)
+
+	server := NewServerWithConfig(Config{
+		HTTPAddr:      "127.0.0.1:0",
+		FallbackDelay: 50 * time.Millisecond,
+		AffinityTTL:   time.Minute,
+	}, balancer.NewFailover([]*netif.NetInterface{primary, secondary}))
+
+	var mu sync.Mutex
+	var attempts []string
+	primaryFails := true
+	secondaryFails := false
+
+	server.dial = func(_ context.Context, _, _ string, local net.Addr) (net.Conn, error) {
+		ip, _, _ := net.SplitHostPort(local.String())
+		mu.Lock()
+		attempts = append(attempts, ip)
+		pFail, sFail := primaryFails, secondaryFails
+		mu.Unlock()
+
+		if ip == "192.0.2.1" && pFail {
+			return nil, errors.New("unreachable over wan")
+		}
+		if ip == "192.0.2.2" && sFail {
+			return nil, errors.New("unreachable over lan")
+		}
+		c1, c2 := net.Pipe()
+		_ = c1.Close()
+		return c2, nil
+	}
+
+	// 1st dial: primary fails, secondary succeeds -> pins intranet.test to secondary.
+	conn1, err := server.dialWithBalancer(context.Background(), "tcp", "intranet.test:443")
+	if err != nil {
+		t.Fatalf("first dial: %v", err)
+	}
+	_ = conn1.Close()
+
+	// 2nd dial (different port, same host): should go directly to secondary in 1 attempt.
+	mu.Lock()
+	attempts = nil
+	mu.Unlock()
+	conn2, err := server.dialWithBalancer(context.Background(), "tcp", "intranet.test:80")
+	if err != nil {
+		t.Fatalf("second dial: %v", err)
+	}
+	_ = conn2.Close()
+
+	mu.Lock()
+	secondAttempts := append([]string(nil), attempts...)
+	mu.Unlock()
+	if len(secondAttempts) != 1 || secondAttempts[0] != "192.0.2.2" {
+		t.Fatalf("second dial attempts = %v, want [192.0.2.2]", secondAttempts)
+	}
+
+	// 3rd dial: both fail -> affinity must be evicted.
+	mu.Lock()
+	primaryFails = true
+	secondaryFails = true
+	mu.Unlock()
+	if _, err := server.dialWithBalancer(context.Background(), "tcp", "intranet.test:443"); err == nil {
+		t.Fatal("expected error when both interfaces fail")
+	}
+
+	// 4th dial: primary recovers -> without stale affinity, primary is tried first.
+	mu.Lock()
+	primaryFails = false
+	secondaryFails = false
+	attempts = nil
+	mu.Unlock()
+	conn4, err := server.dialWithBalancer(context.Background(), "tcp", "intranet.test:443")
+	if err != nil {
+		t.Fatalf("fourth dial: %v", err)
+	}
+	_ = conn4.Close()
+
+	mu.Lock()
+	fourthAttempts := append([]string(nil), attempts...)
+	mu.Unlock()
+	if len(fourthAttempts) != 1 || fourthAttempts[0] != "192.0.2.1" {
+		t.Fatalf("fourth dial attempts = %v, want [192.0.2.1]", fourthAttempts)
+	}
+}
+
+func TestRoundRobinDoesNotPinWhenFirstAttemptSucceeds(t *testing.T) {
+	first := &netif.NetInterface{Name: "isp1", IP: net.ParseIP("192.0.2.1")}
+	second := &netif.NetInterface{Name: "isp2", IP: net.ParseIP("192.0.2.2")}
+	first.SetAlive(true)
+	second.SetAlive(true)
+
+	server := NewServer("127.0.0.1:0", balancer.NewRoundRobin([]*netif.NetInterface{first, second}))
+	var used []string
+	server.dial = func(_ context.Context, _, _ string, local net.Addr) (net.Conn, error) {
+		ip, _, _ := net.SplitHostPort(local.String())
+		used = append(used, ip)
+		c1, c2 := net.Pipe()
+		_ = c1.Close()
+		return c2, nil
+	}
+
+	for range 4 {
+		conn, err := server.dialWithBalancer(context.Background(), "tcp", "public.example:443")
+		if err != nil {
+			t.Fatalf("dialWithBalancer: %v", err)
+		}
+		_ = conn.Close()
+	}
+
+	want := []string{"192.0.2.1", "192.0.2.2", "192.0.2.1", "192.0.2.2"}
+	if strings.Join(used, ",") != strings.Join(want, ",") {
+		t.Fatalf("round-robin sequence = %v, want %v", used, want)
 	}
 }

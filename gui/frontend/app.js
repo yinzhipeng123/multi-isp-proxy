@@ -59,13 +59,31 @@ let selectedIfaces = new Set();
 let running = false;
 let refreshTimer = null;
 let savedConfig = null; // loaded from backend
+let savedSelectionsApplied = false;
+let loadingInterfaces = false;
 
 // ---------- DOM helpers ----------
 const $ = (sel) => document.querySelector(sel);
 
+function resetActionButtons() {
+  const btnStart = $("#btn-start");
+  if (btnStart) {
+    btnStart.disabled = false;
+    btnStart.textContent = "启动代理";
+  }
+  const btnStop = $("#btn-stop");
+  if (btnStop) {
+    btnStop.disabled = false;
+    btnStop.textContent = "停止代理";
+  }
+}
+
 function setView(name) {
   $("#view-setup").style.display = name === "setup" ? "block" : "none";
   $("#view-running").style.display = name === "running" ? "block" : "none";
+  if (name === "setup") {
+    resetActionButtons();
+  }
 }
 
 function setBadge(text, cls) {
@@ -101,8 +119,23 @@ function formatBytes(b) {
 
 // ---------- Interface list ----------
 async function loadInterfaces(retries = 0) {
+  if (loadingInterfaces && retries === 0) {
+    return;
+  }
+  loadingInterfaces = true;
+
   const list = $("#iface-list");
-  list.innerHTML = '<div class="loading">加载接口中...</div>';
+  // Capture currently selected interface names so refreshes preserve user choices
+  const previousSelectedNames = new Set();
+  allInterfaces.forEach((iface, i) => {
+    if (selectedIfaces.has(i)) {
+      previousSelectedNames.add(iface.friendlyName || iface.name);
+    }
+  });
+
+  if (allInterfaces.length === 0) {
+    list.innerHTML = '<div class="loading">加载接口中...</div>';
+  }
 
   try {
     console.log("[gui-js] loadInterfaces called, retries=" + retries);
@@ -115,20 +148,33 @@ async function loadInterfaces(retries = 0) {
       // Backend may still be discovering; retry a few times before giving up
       if (retries < 10) {
         list.innerHTML = `<div class="loading">正在加载网络接口，请稍候... (${retries + 1}/10)</div>`;
-        setTimeout(() => loadInterfaces(retries + 1), 3000);
+        loadingInterfaces = false;
+        setTimeout(() => loadInterfaces(retries + 1), 1500);
         return;
       }
       list.innerHTML = '<div class="loading" style="color:var(--warning);">加载超时，请刷新接口</div>';
       return;
     }
-    // Re-apply saved selections (by name) after fresh interface list arrives
-    applySavedInterfaceSelections();
+
+    if (!savedSelectionsApplied && savedConfig && savedConfig.selectedIfaces && savedConfig.selectedIfaces.length > 0) {
+      applySavedInterfaceSelections();
+      savedSelectionsApplied = true;
+    } else if (previousSelectedNames.size > 0) {
+      selectedIfaces.clear();
+      allInterfaces.forEach((iface, i) => {
+        if (previousSelectedNames.has(iface.friendlyName || iface.name)) {
+          selectedIfaces.add(i);
+        }
+      });
+    }
     renderInterfaceList();
     updateIfaceCount();
   } catch (err) {
     console.log("[gui-js] loadInterfaces error:", err);
     App.LogFrontend("loadInterfaces error: " + err);
     list.innerHTML = `<div class="loading" style="color:var(--danger);">获取接口失败: ${err}</div>`;
+  } finally {
+    loadingInterfaces = false;
   }
 }
 
@@ -220,12 +266,7 @@ async function startProxy() {
     setFooter("启动失败");
   } finally {
     btnStart.disabled = false;
-    // Only restore if the setup view is still visible (i.e. start failed
-    // and we're back on the setup screen). If start succeeded, the running
-    // view is showing and this button is irrelevant.
-    if ($("#view-setup").style.display !== "none") {
-      btnStart.innerHTML = "启动代理";
-    }
+    btnStart.textContent = "启动代理";
   }
 }
 
@@ -438,6 +479,19 @@ document.addEventListener("DOMContentLoaded", async () => {
     setBadge("未运行", "badge-off");
     setView("setup");
     setFooter("代理已停止");
+    loadInterfaces();
+  });
+
+  // Listen for unexpected proxy runtime errors — return to setup view and show error
+  onEvent("app:proxy-error", (msg) => {
+    console.log("[gui-js] app:proxy-error event received: " + msg);
+    App.LogFrontend("app:proxy-error event received: " + msg);
+    running = false;
+    stopRefresh();
+    setBadge("错误", "badge-error");
+    setView("setup");
+    showError("代理异常退出: " + msg);
+    setFooter("代理异常退出");
     loadInterfaces();
   });
 

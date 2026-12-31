@@ -13,8 +13,8 @@ jobs:
     name: Verify
     uses: ./.github/workflows/ci.yml
 
-  release:
-    name: Build and publish
+  build:
+    name: Build (${{ matrix.goos }})
     needs: ci
     strategy:
       matrix:
@@ -25,8 +25,6 @@ jobs:
             goos: linux
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
-    permissions:
-      contents: write
     env:
       VERSION: ${{ github.ref_name }}
     steps:
@@ -64,14 +62,19 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           $version = $env:VERSION
-          # CLI / TUI
+          # CLI / TUI (must keep console subsystem so terminal output and TUI work)
           $env:CGO_ENABLED = "0"
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
-          go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=${version}" -o dist/multi-isp-proxy_windows_amd64.exe ./cmd/multi-isp-proxy
-          # GUI (Wails v2, requires CGO for WebView2 on some setups, but works with CGO_ENABLED=0 for static)
+          go build -trimpath -ldflags "-s -w -X main.version=${version}" -o dist/multi-isp-proxy_windows_amd64.exe ./cmd/multi-isp-proxy
+          $actualVersion = (& .\dist\multi-isp-proxy_windows_amd64.exe -version).Trim()
+          if ($actualVersion -ne "multi-isp-proxy ${version}") {
+            Write-Error "Unexpected CLI version output: $actualVersion"
+            exit 1
+          }
+          # GUI (Wails v2 production build without console window)
           $env:CGO_ENABLED = "0"
-          go build -tags dev -trimpath -ldflags "-s -w -H windowsgui -X main.version=${version}" -o dist/MultiISPProxy_windows_amd64.exe ./gui
+          go build -tags "desktop,production" -trimpath -ldflags "-s -w -H windowsgui -X main.version=${version}" -o dist/MultiISPProxy_windows_amd64.exe ./gui
           Write-Host "Built: multi-isp-proxy_windows_amd64.exe"
           Write-Host "Built: MultiISPProxy_windows_amd64.exe"
 
@@ -84,35 +87,44 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o dist/multi-isp-proxy_linux_amd64 ./cmd/multi-isp-proxy
           ./dist/multi-isp-proxy_linux_amd64 -version | grep -Fx "multi-isp-proxy ${VERSION}"
 
+      - name: Upload built binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.goos }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download built binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
       - name: Create checksums
         shell: bash
         run: |
           cd dist
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            sha256sum multi-isp-proxy_windows_amd64.exe MultiISPProxy_windows_amd64.exe > checksums_windows.txt
-          else
-            sha256sum multi-isp-proxy_linux_amd64 > checksums_linux.txt
-          fi
+          sha256sum MultiISPProxy_windows_amd64.exe multi-isp-proxy_windows_amd64.exe multi-isp-proxy_linux_amd64 > checksums.txt
+          cat checksums.txt
 
-      - name: Publish Windows release
-        if: runner.os == 'Windows'
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3.0.3
         with:
-          name: Multi ISP Proxy ${{ github.ref_name }} (Windows)
-          draft: true
+          name: Multi ISP Proxy ${{ github.ref_name }}
+          draft: false
+          generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            dist/multi-isp-proxy_windows_amd64.exe
             dist/MultiISPProxy_windows_amd64.exe
-            dist/checksums_windows.txt
-
-      - name: Publish Linux release
-        if: runner.os == 'Linux'
-        uses: softprops/action-gh-release@v3.0.3
-        with:
-          name: Multi ISP Proxy ${{ github.ref_name }} (Linux)
-          draft: true
-          fail_on_unmatched_files: true
-          files: |
+            dist/multi-isp-proxy_windows_amd64.exe
             dist/multi-isp-proxy_linux_amd64
-            dist/checksums_linux.txt
+            dist/checksums.txt

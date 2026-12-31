@@ -11,8 +11,8 @@ Multi ISP Proxy 是一个运行在本地的 **HTTP / SOCKS5 代理**，能把新
 
 ## 功能特性
 
-- 在 `127.0.0.1:10801` 运行 HTTP 代理（端口可配置）
-- 在 `127.0.0.1:10802` 运行 SOCKS5 代理
+- 在 `127.0.0.1:1080` 运行 HTTP 代理（端口可配置）
+- 在 `127.0.0.1:1081` 运行 SOCKS5 代理
 - 支持**轮询（round-robin）**和**故障转移（failover）**两种负载均衡模式
 - 可自动设置/恢复当前用户的 Windows 系统代理
 - **图形界面（GUI）**：可视化选择接口、启停代理、查看流量统计
@@ -48,7 +48,7 @@ SOCKS5 TCP 已支持。SOCKS5 UDP 为实验性，请根据目标应用自行验�
 
 ### 3. 配置参数
 
-- **代理地址**：默认 `127.0.0.1:10801`
+- **代理地址**：默认 `127.0.0.1:1080`
 - **负载均衡模式**：
   - **轮询（Round-Robin）**：新连接依次分配到各接口
   - **故障转移（Failover）**：优先使用第一个接口，不可用时切换
@@ -86,9 +86,9 @@ SOCKS5 TCP 已支持。SOCKS5 UDP 为实验性，请根据目标应用自行验�
 
 ```json
 {
-  "addr": "127.0.0.1:10801",
+  "addr": "127.0.0.1:1080",
   "mode": "failover",
-  "autoProxy": false,
+  "autoSystemProxy": false,
   "selectedIfaces": ["WLAN", "以太网"]
 }
 ```
@@ -139,7 +139,7 @@ go mod download
 
 ```powershell
 New-Item -ItemType Directory -Force dist | Out-Null
-go build -tags dev -ldflags "-H windowsgui" -o dist\MultiISPProxy.exe ./gui
+go build -tags "desktop,production" -ldflags "-H windowsgui" -o dist\MultiISPProxy.exe ./gui
 .\dist\MultiISPProxy.exe
 ```
 

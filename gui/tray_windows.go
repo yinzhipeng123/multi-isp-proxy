@@ -40,24 +40,24 @@ const (
 	nifIcon    = 0x00000002
 	nifTip     = 0x00000004
 
-	wmCommand   = 0x0111
-	wmRbuttonUp = 0x0205
-	wmLbuttonUp = 0x0202
+	wmCommand    = 0x0111
+	wmRbuttonUp  = 0x0205
+	wmLbuttonUp  = 0x0202
 	wmLbuttonDbl = 0x0203
-	wmDestroy   = 0x0002
+	wmDestroy    = 0x0002
 
 	IMAGE_ICON      = 1
 	LR_LOADFROMFILE = 0x00000010
 	LR_DEFAULTSIZE  = 0x00000040
 
-	MFT_STRING    = 0
-	MF_SEPARATOR  = 0x0008
-	MFT_SEPARATOR = 0x00080000
-	MFS_DISABLED  = 0x0002
-	MIIM_STATE    = 0x0001
-	MIIM_ID       = 0x0002
-	MIIM_STRING   = 0x0040
-	MIIM_FTYPE    = 0x0100
+	MFT_STRING      = 0
+	MF_SEPARATOR    = 0x0008
+	MFT_SEPARATOR   = 0x00080000
+	MFS_DISABLED    = 0x0002
+	MIIM_STATE      = 0x0001
+	MIIM_ID         = 0x0002
+	MIIM_STRING     = 0x0040
+	MIIM_FTYPE      = 0x0100
 	TPM_BOTTOMALIGN = 0x0020
 	TPM_RIGHTBUTTON = 0x0002
 	CS_HREDRAW      = 0x0002
@@ -117,12 +117,12 @@ type menuItemInfo struct {
 type winPoint struct{ X, Y int32 }
 
 type winMsg struct {
-	Hwnd   uintptr
+	Hwnd    uintptr
 	Message uint32
-	WParam uintptr
-	LParam uintptr
-	Time   uint32
-	Pt     winPoint
+	WParam  uintptr
+	LParam  uintptr
+	Time    uint32
+	Pt      winPoint
 }
 
 // ---------- Win32 procs ----------
@@ -249,12 +249,12 @@ func initTrayWindow() error {
 	}
 
 	wcex := wndClassEx{
-		Size:        uint32(unsafe.Sizeof(wndClassEx{})),
-		Style:       CS_HREDRAW | CS_VREDRAW,
-		WndProc:     syscall.NewCallback(trayWndProc),
-		Instance:    instance,
-		Background:  6, // COLOR_WINDOW+1
-		ClassName:   classNamePtr,
+		Size:       uint32(unsafe.Sizeof(wndClassEx{})),
+		Style:      CS_HREDRAW | CS_VREDRAW,
+		WndProc:    syscall.NewCallback(trayWndProc),
+		Instance:   instance,
+		Background: 6, // COLOR_WINDOW+1
+		ClassName:  classNamePtr,
 	}
 	res, _, _ := pRegisterClassEx.Call(uintptr(unsafe.Pointer(&wcex)))
 	if res == 0 {
@@ -273,15 +273,15 @@ func initTrayWindow() error {
 	)
 	_ = WS_POPUP
 	hwnd, _, err := pCreateWindowEx.Call(
-		0,                                    // dwExStyle (0 = no tool window)
+		0,                                     // dwExStyle (0 = no tool window)
 		uintptr(unsafe.Pointer(classNamePtr)), // lpClassName
-		0,                                    // lpWindowName (none)
-		0,                                    // dwStyle: 0 = no visible chrome
-		0, 0, 0, 0,                           // pos/size (irrelevant, hidden)
-		0,                                    // hWndParent: NULL = top-level
-		0,                                    // hMenu
-		uintptr(instance),                    // hInstance
-		0,                                    // lpParam
+		0,                                     // lpWindowName (none)
+		0,                                     // dwStyle: 0 = no visible chrome
+		0, 0, 0, 0,                            // pos/size (irrelevant, hidden)
+		0,                 // hWndParent: NULL = top-level
+		0,                 // hMenu
+		uintptr(instance), // hInstance
+		0,                 // lpParam
 	)
 	if hwnd == 0 {
 		return fmt.Errorf("CreateWindowExW: %w", err)
@@ -301,8 +301,6 @@ func initTrayWindow() error {
 	return nil
 }
 
-
-
 // trayWndProc is the window procedure for the hidden tray window.
 func trayWndProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 	switch msg {
@@ -316,11 +314,10 @@ func trayWndProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 			go e.fn()
 		}
 	case trayWmMsg:
-		log.Printf("[gui] tray: tray callback msg lparam=0x%X", lparam)
 		switch lparam {
 		case wmRbuttonUp:
 			showTrayMenu()
-		case wmLbuttonUp, wmLbuttonDbl:
+		case wmLbuttonUp:
 			go trayShowWindow()
 		}
 	case trayWmTaskbar:
@@ -357,7 +354,7 @@ type menuEntry struct {
 
 var (
 	menuMu    sync.RWMutex
-	menuItems = make(map[uint32]menuEntry)
+	menuItems        = make(map[uint32]menuEntry)
 	menuSeq   uint32 = 0x2000
 )
 
@@ -491,43 +488,63 @@ func updateTrayTooltip(text string) {
 // pointer set by the App at startup (see setTrayApp in app.go). This
 // avoids a circular dependency between the tray and the app.
 
-var trayApp *App
+var (
+	trayAppMu sync.RWMutex
+	trayApp   *App
+)
 
-func setTrayApp(a *App) { trayApp = a }
+func setTrayApp(a *App) {
+	trayAppMu.Lock()
+	trayApp = a
+	trayAppMu.Unlock()
+}
+
+func getTrayApp() *App {
+	trayAppMu.RLock()
+	defer trayAppMu.RUnlock()
+	return trayApp
+}
 
 func trayShowWindow() {
-	if trayApp == nil || trayApp.ctx == nil {
+	app := getTrayApp()
+	if app == nil {
+		return
+	}
+	ctx := app.Context()
+	if ctx == nil {
 		return
 	}
 	log.Printf("[gui] tray: Show main window clicked")
-	wruntime.WindowShow(trayApp.ctx)
-	wruntime.WindowUnminimise(trayApp.ctx)
+	wruntime.WindowShow(ctx)
+	wruntime.WindowUnminimise(ctx)
 }
 
 func trayStopProxy() {
-	if trayApp == nil {
+	app := getTrayApp()
+	if app == nil {
 		return
 	}
 	log.Printf("[gui] tray: Stop proxy clicked")
-	if err := trayApp.StopProxy(); err != nil {
+	if err := app.StopProxy(); err != nil {
 		log.Printf("[gui] tray stop error: %v", err)
 		return
 	}
 	// Notify the frontend so it switches back to the setup view.
-	if trayApp.ctx != nil {
-		wruntime.EventsEmit(trayApp.ctx, "app:proxy-stopped")
+	if ctx := app.Context(); ctx != nil {
+		wruntime.EventsEmit(ctx, "app:proxy-stopped")
 		log.Printf("[gui] tray: emitted app:proxy-stopped event")
 	}
 }
 
 func trayQuit() {
-	if trayApp == nil {
+	app := getTrayApp()
+	if app == nil {
 		return
 	}
 	log.Printf("[gui] tray: Quit clicked")
-	trayApp.quitRequested = true
-	if trayApp.ctx != nil {
-		wruntime.Quit(trayApp.ctx)
+	app.RequestQuit()
+	if ctx := app.Context(); ctx != nil {
+		wruntime.Quit(ctx)
 	}
 }
 

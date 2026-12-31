@@ -41,3 +41,21 @@ func TestMonitorChecksImmediatelyAndStops(t *testing.T) {
 		t.Fatal("monitor did not stop after cancellation")
 	}
 }
+
+func TestMarkSuccessAndRecentlyActive(t *testing.T) {
+	iface := &NetInterface{Name: "intranet", IP: net.ParseIP("10.0.0.2")}
+	if iface.RecentlyActive(time.Minute) {
+		t.Fatal("fresh interface should not be marked recently active")
+	}
+
+	iface.MarkSuccess()
+	if !iface.IsAlive() {
+		t.Fatal("MarkSuccess should set Alive=true")
+	}
+	if !iface.RecentlyActive(time.Minute) {
+		t.Fatal("RecentlyActive should be true immediately after MarkSuccess")
+	}
+	if iface.RecentlyActive(0) {
+		t.Fatal("RecentlyActive with zero window should be false")
+	}
+}
